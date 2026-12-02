@@ -45,6 +45,8 @@ pub enum Msg {
     SnapDone { path: Option<PathBuf>, copied: bool, err: Option<String>, thumb: Option<Img> },
     /// нить закончила
     Finished,
+    /// the screen reader asked to focus (false) or press (true) the control with this index
+    A11y(usize, bool),
 }
 
 struct Out {
@@ -88,6 +90,9 @@ pub struct App {
     pub cfg: crate::cfg::Cfg,
     pub snap: Option<Snap>,
     pub tx: Sender<Msg>,
+    /// the controls of the last frame that had any (the toolbar is on one output only) and which output that was
+    reader: nemo_px::a11y_bridge::Reader,
+    a11y_surf: usize,
     t0: Instant,
     /// нитей в работе: пока они идут, процесс жив, даже когда оверлей уже закрыт
     pending: u32,
@@ -153,6 +158,8 @@ pub fn run(mode: Mode, delay: u32, look: Look, cfg: crate::cfg::Cfg, lock: Optio
         cfg,
         snap: None,
         tx,
+        reader: Default::default(),
+        a11y_surf: 0,
         t0: Instant::now(),
         pending: 0,
         closing: false,
@@ -269,6 +276,14 @@ impl App {
             Msg::SnapText(qr, text) => self.on_snap_text(qr, text),
             Msg::SnapDone { path, copied, err, thumb } => self.on_snap_done(path, copied, err, thumb),
             Msg::Finished => self.pending = self.pending.saturating_sub(1),
+            // a press from the screen reader is a click on the control under the centre of that node (on the output that drew it)
+            Msg::A11y(k, press) => {
+                let act = self.surfs.get(self.a11y_surf).zip(self.reader.node(k)).and_then(|(s, n)| nemo_px::a11y::zone_for(&s.zones, n)).map(|z| z.act.clone());
+                if let (true, Some(Act::Btn(b))) = (press, act) {
+                    self.snap_btn(b);
+                    self.dirty();
+                }
+            }
         }
     }
 
@@ -320,11 +335,22 @@ impl App {
         let down = self.press.as_ref().is_some_and(|p| p.0 == s.id);
         {
             let mut ui: Ui = nemo_px::ui::Ui { cv: Canvas::new(buf, w, h), f: &mut self.fonts, ic: &mut self.icons, t: self.look.theme, zones: vec![], ptr, down, anim: false, blink: false, tr: crate::i18n::tr };
+            self.reader.begin();
             draw::draw(&mut ui, sn, self.cfg.loupe, self.t0, &s.name, w, h);
             s.zones = std::mem::take(&mut ui.zones);
             s.anim = ui.anim;
         }
         let surf = s.layer.wl_surface().clone();
+        {
+            let tx = self.tx.clone();
+            if self.reader.end_if_any("", "nemo-shot", move || {
+                Box::new(move |k, press| {
+                    let _ = tx.send(Msg::A11y(k, press));
+                })
+            }) {
+                self.a11y_surf = i;
+            }
+        }
         surf.damage_buffer(0, 0, w, h);
         if s.anim {
             surf.frame(&self.qh, surf.clone());
